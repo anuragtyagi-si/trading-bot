@@ -1,0 +1,150 @@
+# Default configuration. Paper trading is the default mode; live trading is disabled.
+# Secrets never live in this file: only the *names* of environment variables do.
+
+mode: paper                     # paper | live (live additionally needs live_trading.enabled + env keys)
+
+live_trading:
+  enabled: false                # must be flipped explicitly; even then no live order path exists yet
+  exchange: coindcx
+  api_key_env: COINDCX_API_KEY
+  api_secret_env: COINDCX_API_SECRET
+
+account:
+  starting_equity: 1000000      # in the quote currency of the traded symbols (one currency per run)
+
+data:
+  cache_dir: data/cache
+  exchange: coindcx             # public market data source (no keys)
+  timeframe: 1h
+
+strategy: ema_trend             # ema_trend | rsi_mean_reversion
+
+strategies:
+  ema_trend:
+    fast_period: 20
+    slow_period: 50
+    atr_period: 14
+    atr_stop_mult: 2.0          # initial stop distance in ATRs
+    atr_trail_mult: 3.0         # trailing stop distance in ATRs (0 disables trailing)
+  rsi_mean_reversion:
+    rsi_period: 14
+    oversold: 30
+    overbought: 70
+    exit_level: 50
+    atr_period: 14
+    atr_stop_mult: 2.0
+    atr_target_mult: 0.0        # 0 disables the profit target
+    trend_filter: false         # only trade with the trend EMA when true
+    trend_period: 200
+
+risk:
+  risk_per_trade_pct: 1.0       # equity risked between entry and stop
+  max_risk_per_trade_pct: 2.0   # hard cap; proposals above it are rejected
+  max_concurrent_positions: 3
+  max_daily_loss_pct: 3.0       # blocks new entries until the next trading day
+  max_drawdown_pct: 15.0        # circuit breaker: halts trading until manually reset
+  max_leverage: 1.0             # notional / equity cap (instruments may override)
+  flatten_on_halt: true
+  kill_switch_file: KILL_SWITCH # create this file (or set TRADING_BOT_KILL=1) to stop new entries
+  timezone: Asia/Kolkata        # day boundary for the daily-loss limit
+
+backtest:
+  fee_bps: 10                   # per fill, on notional
+  slippage_bps: 5               # per market/stop fill, adverse
+  history_window: 500           # closed candles handed to the strategy
+  tds_reduces_equity: true      # 1% VDA TDS is cash withheld at source (creditable at filing)
+
+paper:
+  poll_seconds: 30
+  warmup_candles: 300
+
+records:
+  output_dir: records
+
+reporting:
+  output_dir: reports
+
+logging:
+  level: INFO
+  file: logs/trading_bot.log
+  max_bytes: 5000000
+  backup_count: 5
+
+# Session calendars. Holidays are a stub: fill with ISO dates from the exchange circular.
+sessions:
+  mcx:
+    timezone: Asia/Kolkata
+    open: "09:00"
+    close: "23:30"
+    weekdays: [0, 1, 2, 3, 4]
+    holidays: []
+
+# Contract specs. Verify against the exchange before relying on them.
+instruments:
+  BTC/INR:
+    exchange: coindcx
+    asset_class: crypto
+    quote_currency: INR
+    tick_size: 0.1
+    qty_step: 0.00001
+    min_qty: 0.00001
+    tds_bps: 100                # Sec. 194S: 1% TDS on VDA sale consideration
+  ETH/INR:
+    exchange: coindcx
+    asset_class: crypto
+    quote_currency: INR
+    tick_size: 0.1
+    qty_step: 0.0001
+    min_qty: 0.0001
+    tds_bps: 100
+  BTC/USDT:
+    exchange: coindcx
+    asset_class: crypto
+    quote_currency: USDT
+    tick_size: 0.01
+    qty_step: 0.00001
+    min_qty: 0.00001
+    tds_bps: 100
+  ETH/USDT:
+    exchange: coindcx
+    asset_class: crypto
+    quote_currency: USDT
+    tick_size: 0.01
+    qty_step: 0.0001
+    min_qty: 0.0001
+    tds_bps: 100
+  XAUUSD:                       # research/backtest only (see README: FEMA caution)
+    exchange: research
+    asset_class: gold
+    quote_currency: USD
+    tick_size: 0.01
+    qty_step: 0.01              # troy ounces
+    min_qty: 0.01
+    allow_short: true
+    price_quotation: USD per troy ounce
+  MCX:GOLD:
+    exchange: mcx
+    asset_class: gold
+    quote_currency: INR
+    tick_size: 1
+    qty_step: 1                 # lots
+    min_qty: 1
+    contract_multiplier: 100    # 1 kg lot / 10 g quotation
+    price_quotation: INR per 10 g
+    session: mcx
+    allow_short: true
+    max_leverage: 5.0           # futures are margined; cap chosen conservatively
+    expiry_note: Monthly futures; roll before the tender period. Rollover is not automated.
+  MCX:GOLDM:
+    exchange: mcx
+    asset_class: gold
+    quote_currency: INR
+    tick_size: 1
+    qty_step: 1
+    min_qty: 1
+    contract_multiplier: 10     # 100 g lot / 10 g quotation
+    price_quotation: INR per 10 g
+    session: mcx
+    allow_short: true
+    max_leverage: 5.0
+    expiry_note: Monthly futures; roll before the tender period. Rollover is not automated.
