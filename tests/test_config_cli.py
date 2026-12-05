@@ -48,7 +48,7 @@ def test_invalid_config_is_rejected(make_config, overrides, message):
 
 def test_repository_contains_no_secrets_and_ignores_env_files():
     gitignore = (REPO_ROOT / ".gitignore").read_text().split()
-    assert {".env", "data/cache/", "logs/"} <= set(gitignore)
+    assert {".env", "data/cache/", "/logs/"} <= set(gitignore)
     example = (REPO_ROOT / ".env.example").read_text()
     values = re.findall(r"^[A-Z_]+=(.*)$", example, flags=re.MULTILINE)
     assert values and all(value in {"0", ""} or value.startswith("your-") for value in values)
