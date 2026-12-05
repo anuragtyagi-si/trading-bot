@@ -15,7 +15,7 @@ dist/
 
 # runtime artefacts
 data/cache/
-logs/
-reports/
-records/
+/logs/
+/reports/
+/records/
 KILL_SWITCH
