@@ -14,19 +14,78 @@ account:
 
 data:
   cache_dir: data/cache
-  exchange: coindcx             # public market data source (no keys)
+  exchange: coindcx             # public data source for symbols whose own exchange has no adapter
   timeframe: 1h
 
-strategy: ema_trend             # ema_trend | rsi_mean_reversion
+# Default strategy. S1-S4 are the research starter set (docs/research/strategy-research-grok.md);
+# ema_trend and rsi_mean_reversion are kept as simple reference implementations.
+# Every strategy is a hypothesis: none is claimed to be profitable.
+strategy: tsmom_trend           # tsmom_trend | donchian_breakout | range_mean_reversion | guarded_trend | ema_trend | rsi_mean_reversion
 
 strategies:
-  ema_trend:
+  tsmom_trend:                  # S1: dual-timeframe time-series momentum
+    signal_timeframe: 1d        # bias from completed daily bars built from the data timeframe
+    lookback: 20                # signal bars; research range 20-120
+    ma_period: 50               # signal bars; research range 50-200
+    entry_ema_period: 20        # entry-timeframe confirmation
+    atr_period: 14
+    atr_stop_mult: 2.0          # research range 1.5-4
+    atr_trail_mult: 3.0         # 0 disables trailing
+    regime_filter: true         # entries only in a TREND regime
+    regime: &regime             # shared regime filter (2-of-3 vote: ADX, volatility percentile, slope)
+      timeframe: 4h             # evaluated on completed higher-timeframe bars
+      adx_period: 14
+      adx_trend: 25
+      adx_range: 20
+      vol_period: 20
+      vol_lookback: 100
+      vol_trend_percentile: 60
+      vol_range_percentile: 40
+      slope_period: 50
+      slope_lookback: 10
+      slope_min_atr: 1.0
+  donchian_breakout:            # S2: volatility breakout
+    channel_period: 20          # research range 10-55
+    exit_period: 10
+    atr_period: 14
+    atr_stop_mult: 2.0
+    atr_trail_mult: 0.0         # 0: exit on the opposite channel or the stop only
+    compression_percentile: 40  # bandwidth percentile that must precede the breakout (0 disables)
+    compression_period: 20
+    compression_lookback: 100
+    compression_window: 10
+    trend_timeframe: 1d         # only break out in the direction of the daily trend (null disables)
+    trend_ma_period: 50
+    regime_filter: false
+    regime: *regime
+  range_mean_reversion:         # S3: fade extremes, RANGE regime only
+    lookback: 20                # research range 20-100
+    entry_z: 2.0                # research range 1.5-2.5
+    atr_period: 14
+    atr_stop_mult: 1.5          # research range 1-2
+    atr_target_mult: 0.0        # 0: target the moving average; else 0.5-1.5 ATR
+    max_bars: 12                # time stop; research range 6-24
+    size_fraction: 0.5          # half the normal risk budget
+    regime_filter: true
+    regime: *regime
+  guarded_trend:                # S4: base strategy + gold event guard + crypto funding guard
+    base: tsmom_trend
+    event_guard:
+      asset_classes: [gold]
+      minutes_before: 30
+      minutes_after: 30
+      size_scalar: 0.0          # 0 blocks the entry; 0-0.5 shrinks it
+      events: []                # stub: UTC release times of US CPI / NFP / FOMC, e.g. "2027-01-13T13:30:00Z"
+    funding_guard:
+      max_adverse_rate_pct: 0.05  # percent per funding interval against the trade; research range 0.03-0.10
+      size_scalar: 0.0
+  ema_trend:                    # reference implementation
     fast_period: 20
     slow_period: 50
     atr_period: 14
     atr_stop_mult: 2.0          # initial stop distance in ATRs
     atr_trail_mult: 3.0         # trailing stop distance in ATRs (0 disables trailing)
-  rsi_mean_reversion:
+  rsi_mean_reversion:           # reference implementation
     rsi_period: 14
     oversold: 30
     overbought: 70
@@ -37,22 +96,76 @@ strategies:
     trend_filter: false         # only trade with the trend EMA when true
     trend_period: 200
 
-risk:
-  risk_per_trade_pct: 1.0       # equity risked between entry and stop
-  max_risk_per_trade_pct: 2.0   # hard cap; proposals above it are rejected
-  max_concurrent_positions: 3
-  max_daily_loss_pct: 3.0       # blocks new entries until the next trading day
-  max_drawdown_pct: 15.0        # circuit breaker: halts trading until manually reset
-  max_leverage: 1.0             # notional / equity cap (instruments may override)
-  flatten_on_halt: true
-  kill_switch_file: KILL_SWITCH # create this file (or set TRADING_BOT_KILL=1) to stop new entries
-  timezone: Asia/Kolkata        # day boundary for the daily-loss limit
+# Parameter grids for 'backtest --walk-forward'. Every combination is logged as a trial.
+sweeps:
+  tsmom_trend:
+    lookback: [20, 40, 60]
+    atr_stop_mult: [2.0, 3.0]
+  donchian_breakout:
+    channel_period: [20, 40, 55]
+    atr_stop_mult: [2.0, 3.0]
+  range_mean_reversion:
+    entry_z: [1.5, 2.0, 2.5]
+    max_bars: [12, 24]
 
+# Conservative defaults for an unproven system (docs/research/risk-architecture-chatgpt.md, section 6).
+# A value of 0 disables a limit, except where noted. Changing these mid-drawdown is the
+# behaviour they exist to prevent: change them only between runs, with a re-test.
+risk:
+  risk_per_trade_pct: 0.5       # equity risked between entry and stop, costs included
+  max_risk_per_trade_pct: 1.0   # hard cap; proposals above it are rejected (values above 2 are refused)
+  max_concurrent_positions: 3
+  max_daily_loss_pct: 2.0       # no new entries until the next day
+  max_weekly_loss_pct: 4.0      # no new entries until the next week
+  drawdown_response:            # staged risk reduction before the hard halt
+    - {drawdown_pct: 3.0, risk_multiplier: 0.5}
+    - {drawdown_pct: 5.0, risk_multiplier: 0.25}
+  stop_new_trades_drawdown_pct: 7.5   # manage existing positions only
+  max_drawdown_pct: 10.0        # hard halt; manual review and reset required
+  flatten_on_halt: true
+  max_aggregate_open_risk_pct: 1.5    # planned loss across all open positions
+  max_cluster_risk_pct: 1.0     # planned loss across instruments sharing a risk_cluster (BTC + ETH)
+  max_trades_per_day: 5
+  max_trades_per_instrument_per_day: 2
+  min_minutes_between_trades: 30
+  cooldown_consecutive_losses: 3      # this many losses in a row ...
+  cooldown_minutes: 120               # ... pause new entries this long
+  min_reward_to_risk: 1.5       # applies to entries that carry a fixed target
+  include_costs_in_risk: true   # size on stop distance plus round-trip fees, GST, slippage and TDS
+  kelly_fraction: 0.25          # ceiling: never risk more than a quarter of the realised Kelly fraction
+  kelly_min_trades: 30          # trades needed before the Kelly ceiling applies
+  max_leverage: 1.0             # notional / equity cap (instruments may override)
+  kill_switch_file: KILL_SWITCH # create this file (or set TRADING_BOT_KILL=1) to stop new entries
+  timezone: Asia/Kolkata        # day and week boundaries for the loss limits
+
+# Cost model (docs/research/quant-methodology-gemini.md, section 1.6). Instruments override
+# fee_bps / slippage_bps with venue figures; these are the fallbacks.
 backtest:
-  fee_bps: 10                   # per fill, on notional
+  fee_bps: 10                   # per fill, on notional, before GST
   slippage_bps: 5               # per market/stop fill, adverse
-  history_window: 500           # closed candles handed to the strategy
+  gst_pct_on_fees: 18           # GST charged on exchange/broker fees
+  cost_multiplier: 1.0          # scales fees and slippage; run with 2.0 as a cost-stress test
+  stress_slippage_mult: 5.0     # slippage multiple after a candle whose range is ...
+  stress_range_ratio: 2.0       # ... this many times the median range of the last 50 candles
+  history_window: 1500          # closed candles handed to the strategy
   tds_reduces_equity: true      # 1% VDA TDS is cash withheld at source (creditable at filing)
+  vda_tax_rate_pct: 31.2        # Ledger B: 30% + 4% cess on each winning VDA trade, no loss offset
+
+# Promotion gates printed with every backtest. A strategy failing or missing any gate is
+# flagged, not promoted. Thresholds: quant-methodology-gemini.md sections 2.4 and 6.
+validation:
+  min_dsr: 0.95                 # deflated Sharpe ratio at the logged trial count
+  max_pbo: 0.20                 # probability of backtest overfitting (walk-forward sweeps only)
+  min_wfe: 0.50                 # walk-forward efficiency
+  min_oos_sharpe: 0.7           # stitched out-of-sample, after costs
+  max_drawdown_pct: 20.0
+  min_trades: 150
+  min_t_stat: 3.0
+  min_post_tax_profit_factor: 1.25
+  max_cost_drag_pct: 40.0
+  min_positive_neighbour_share: 0.5
+  pbo_blocks: 8
+  trial_log: reports/trial_log.csv
 
 paper:
   poll_seconds: 30
@@ -89,6 +202,10 @@ instruments:
     qty_step: 0.00001
     min_qty: 0.00001
     tds_bps: 100                # Sec. 194S: 1% TDS on VDA sale consideration
+    fee_bps: 50                 # CoinDCX INR spot base tier (0.50% maker and taker), before GST
+    slippage_bps: 5
+    tax_regime: vda
+    risk_cluster: crypto
   ETH/INR:
     exchange: coindcx
     asset_class: crypto
@@ -97,6 +214,10 @@ instruments:
     qty_step: 0.0001
     min_qty: 0.0001
     tds_bps: 100
+    fee_bps: 50
+    slippage_bps: 5
+    tax_regime: vda
+    risk_cluster: crypto
   BTC/USDT:
     exchange: coindcx
     asset_class: crypto
@@ -105,6 +226,9 @@ instruments:
     qty_step: 0.00001
     min_qty: 0.00001
     tds_bps: 100
+    fee_bps: 17                 # CoinDCX crypto-to-crypto spot
+    tax_regime: vda
+    risk_cluster: crypto
   ETH/USDT:
     exchange: coindcx
     asset_class: crypto
@@ -113,7 +237,42 @@ instruments:
     qty_step: 0.0001
     min_qty: 0.0001
     tds_bps: 100
-  XAUUSD:                       # research/backtest only (see README: FEMA caution)
+    fee_bps: 17
+    tax_regime: vda
+    risk_cluster: crypto
+  # Delta Exchange India perpetuals: quoted in USD, margined and settled through INR at the
+  # exchange's own rate (not modelled). Quantity is in contracts.
+  BTC/USD:PERP:
+    exchange: delta_india
+    asset_class: crypto_perp
+    quote_currency: USD
+    tick_size: 0.5
+    qty_step: 1
+    min_qty: 1
+    contract_multiplier: 0.001  # 1 contract = 0.001 BTC
+    allow_short: true
+    fee_bps: 5                  # taker 0.05%, before GST
+    slippage_bps: 4
+    funding_interval_hours: 8
+    default_funding_rate_pct: 0.01   # used only when the data has no funding_rate column
+    tax_regime: vda_assumed     # treatment unsettled: modelled as VDA until a CA advises
+    risk_cluster: crypto
+  ETH/USD:PERP:
+    exchange: delta_india
+    asset_class: crypto_perp
+    quote_currency: USD
+    tick_size: 0.05
+    qty_step: 1
+    min_qty: 1
+    contract_multiplier: 0.01   # 1 contract = 0.01 ETH
+    allow_short: true
+    fee_bps: 5
+    slippage_bps: 4
+    funding_interval_hours: 8
+    default_funding_rate_pct: 0.01
+    tax_regime: vda_assumed
+    risk_cluster: crypto
+  XAUUSD:                       # research/backtest only; offshore XAUUSD/CFD trading is prohibited (FEMA)
     exchange: research
     asset_class: gold
     quote_currency: USD
@@ -133,6 +292,10 @@ instruments:
     price_quotation: INR per 10 g
     session: mcx
     allow_short: true
+    fee_bps: 2.5                # ~0.05% round trip all-in (brokerage, exchange charges, CTT), before GST
+    slippage_bps: 2
+    tax_regime: business        # non-speculative business income; losses can be set off
+    risk_cluster: gold
     max_leverage: 5.0           # futures are margined; cap chosen conservatively
     expiry_note: Monthly futures; roll before the tender period. Rollover is not automated.
   MCX:GOLDM:
@@ -146,5 +309,9 @@ instruments:
     price_quotation: INR per 10 g
     session: mcx
     allow_short: true
+    fee_bps: 2.5                # ~0.05% round trip all-in (brokerage, exchange charges, CTT), before GST
+    slippage_bps: 2
+    tax_regime: business        # non-speculative business income; losses can be set off
+    risk_cluster: gold
     max_leverage: 5.0
     expiry_note: Monthly futures; roll before the tender period. Rollover is not automated.

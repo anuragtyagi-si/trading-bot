@@ -18,6 +18,26 @@ from trading_bot.strategies.base import HOLD, Signal, Strategy
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TEST_SYMBOL = "TEST/INR"
+LENIENT_RISK: dict[str, Any] = {
+    "risk_per_trade_pct": 1.0,
+    "max_risk_per_trade_pct": 2.0,
+    "max_concurrent_positions": 3,
+    "max_daily_loss_pct": 3.0,
+    "max_weekly_loss_pct": 0,
+    "max_drawdown_pct": 15.0,
+    "stop_new_trades_drawdown_pct": 0,
+    "drawdown_response": [],
+    "max_aggregate_open_risk_pct": 0,
+    "max_cluster_risk_pct": 0,
+    "max_trades_per_day": 0,
+    "max_trades_per_instrument_per_day": 0,
+    "min_minutes_between_trades": 0,
+    "cooldown_consecutive_losses": 0,
+    "min_reward_to_risk": 0,
+    "include_costs_in_risk": False,
+    "kelly_fraction": 0,
+    "max_leverage": 1.0,
+}
 
 
 def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
@@ -40,17 +60,25 @@ def make_config(default_raw_config: dict[str, Any], tmp_path: Path) -> Callable[
     """Build a Config from config/default.yaml plus overrides and a simple test instrument.
 
     ``TEST/INR`` has a 0.01 tick, 1-unit lots, no TDS and trades 24x7. Fees default to
-    10 bps and slippage to 0 so expected values are easy to compute by hand.
+    10 bps with no GST and slippage to 0 for every instrument, and the risk section is replaced by
+    ``LENIENT_RISK``, so expected values are easy to compute by hand. Tests of the
+    shipped risk defaults read ``default_raw_config`` instead.
     """
 
     def factory(**overrides: Any) -> Config:
         raw = copy.deepcopy(default_raw_config)
         raw["account"]["starting_equity"] = 100_000
-        raw["backtest"].update({"fee_bps": 10, "slippage_bps": 0})
-        raw["risk"]["kill_switch_file"] = str(tmp_path / "KILL_SWITCH")
+        raw["backtest"].update({"fee_bps": 10, "slippage_bps": 0, "gst_pct_on_fees": 0})
+        raw["risk"] = {**LENIENT_RISK, "kill_switch_file": str(tmp_path / "KILL_SWITCH")}
+        raw["strategy"] = "ema_trend"
+        raw["validation"]["trial_log"] = str(tmp_path / "trial_log.csv")
+        for instrument in raw["instruments"].values():
+            instrument.pop("fee_bps", None)
+            instrument.pop("slippage_bps", None)
         raw["instruments"][TEST_SYMBOL] = {
             "exchange": "coindcx",
             "asset_class": "crypto",
+            "tax_regime": "vda",
             "quote_currency": "INR",
             "tick_size": 0.01,
             "qty_step": 1,

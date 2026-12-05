@@ -20,6 +20,8 @@ class Side(str, Enum):
     BUY = "BUY"
     SELL = "SELL"
     FLAT = "FLAT"
+    EXIT_LONG = "EXIT_LONG"
+    EXIT_SHORT = "EXIT_SHORT"
     HOLD = "HOLD"
 
 
@@ -28,10 +30,11 @@ class Signal:
     """Output of :meth:`Strategy.on_candle`.
 
     ``BUY``/``SELL`` open a position in that direction (or close an opposite one),
-    ``FLAT`` closes any open position and ``HOLD`` does nothing. ``size_hint`` scales the
-    risk budget chosen by the risk manager and must lie in (0, 1]; it can only shrink a
-    position, never enlarge it. ``stop`` and ``target`` are absolute prices and
-    ``trail_distance`` is a price distance for a trailing stop.
+    ``FLAT`` closes any open position, ``EXIT_LONG``/``EXIT_SHORT`` close only a position
+    on that side, and ``HOLD`` does nothing. ``size_hint`` scales the risk budget chosen by
+    the risk manager and must lie in (0, 1]; it can only shrink a position, never enlarge
+    it. ``stop`` and ``target`` are absolute prices, ``trail_distance`` is a price distance
+    for a trailing stop and ``max_bars`` is a time stop in candles held.
     """
 
     side: Side = Side.HOLD
@@ -40,10 +43,13 @@ class Signal:
     target: float | None = None
     trail_distance: float | None = None
     reason: str = ""
+    max_bars: int | None = None
 
     def __post_init__(self) -> None:
         if not 0 < self.size_hint <= 1:
             raise ValueError("size_hint must be in (0, 1]")
+        if self.max_bars is not None and self.max_bars < 1:
+            raise ValueError("max_bars must be >= 1")
 
 
 HOLD = Signal()

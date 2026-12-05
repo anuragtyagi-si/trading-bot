@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import pandas as pd
 
@@ -33,10 +34,16 @@ def build_simulator(
     mode: str = "backtest",
     timeframe: str | None = None,
     fill_listeners: tuple[FillListener, ...] = (),
+    params: dict[str, Any] | None = None,
 ) -> Simulator:
-    """Create a simulator running one instance of the chosen strategy per symbol."""
+    """Create a simulator running one instance of the chosen strategy per symbol.
+
+    ``params`` overrides individual configured strategy parameters (used by sweeps).
+    """
     name = strategy_name or config.strategy
-    strategies = {symbol: build_strategy(name, config.strategy_params(name)) for symbol in symbols}
+    strategies = {
+        symbol: build_strategy(name, config.strategies, config.spec(symbol), overrides=params) for symbol in symbols
+    }
     return Simulator(config, strategies, mode=mode, timeframe=timeframe, fill_listeners=fill_listeners)
 
 
@@ -59,13 +66,15 @@ def run_backtest(
     strategy_name: str | None = None,
     timeframe: str | None = None,
     fill_listeners: tuple[FillListener, ...] = (),
+    params: dict[str, Any] | None = None,
 ) -> BacktestResult:
     """Backtest ``strategy_name`` over ``data`` (symbol -> unified OHLCV candles).
 
     Positions still open at the end are left open and marked at the last close; they are
-    reported in ``open_positions`` and are not counted as trades.
+    reported in ``open_positions`` and are not counted as trades. ``params`` overrides
+    individual strategy parameters.
     """
-    simulator = build_simulator(config, list(data), strategy_name, "backtest", timeframe, fill_listeners)
+    simulator = build_simulator(config, list(data), strategy_name, "backtest", timeframe, fill_listeners, params)
     for event in replay_feed(data, config.backtest.history_window):
         simulator.on_candle(event.symbol, event.history)
     return collect_result(simulator)

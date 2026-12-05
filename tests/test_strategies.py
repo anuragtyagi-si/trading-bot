@@ -9,7 +9,7 @@ import pytest
 from trading_bot.strategies import EmaTrendStrategy, RsiMeanReversionStrategy, Side, Signal, build_strategy
 from trading_bot.strategies.indicators import atr, ema, rsi
 
-from conftest import candles_from_rows
+from conftest import TEST_SYMBOL, candles_from_rows
 
 
 def candles_from_closes(closes: np.ndarray, spread: float = 0.5) -> pd.DataFrame:
@@ -124,11 +124,11 @@ def test_rsi_trend_filter_blocks_counter_trend_entries():
 
 def test_strategies_are_built_from_config_params(make_config):
     config = make_config(strategies={"ema_trend": {"fast_period": 8, "slow_period": 21}})
-    strategy = build_strategy("ema_trend", config.strategy_params("ema_trend"))
+    strategy = build_strategy("ema_trend", config.strategies, config.spec(TEST_SYMBOL))
     assert isinstance(strategy, EmaTrendStrategy)
     assert (strategy.fast_period, strategy.slow_period, strategy.atr_stop_mult) == (8, 21, 2.0)
     with pytest.raises(ValueError, match="Unknown strategy"):
-        build_strategy("martingale", {})
+        build_strategy("martingale", {}, config.spec(TEST_SYMBOL))
     with pytest.raises(ValueError, match="fast_period < slow_period"):
         EmaTrendStrategy(fast_period=50, slow_period=20)
 

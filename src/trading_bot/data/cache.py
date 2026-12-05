@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from trading_bot.data.schema import OHLCV_COLUMNS, normalize_ohlcv
+from trading_bot.data.schema import normalize_ohlcv
 
 
 class CandleCache:
@@ -34,5 +34,5 @@ class CandleCache:
         existing = self.load(exchange, symbol, timeframe)
         merged = normalize_ohlcv(candles if existing is None else pd.concat([existing, candles]))
         path.parent.mkdir(parents=True, exist_ok=True)
-        merged.to_csv(path, index=False, columns=OHLCV_COLUMNS)
+        merged.to_csv(path, index=False)
         return path

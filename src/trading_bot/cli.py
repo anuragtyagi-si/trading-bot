@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import sys
 from collections.abc import Sequence
@@ -14,17 +15,26 @@ import pandas as pd
 from trading_bot import __version__
 from trading_bot.backtest.engine import BacktestResult, run_backtest
 from trading_bot.backtest.feed import replay_feed
-from trading_bot.backtest.walk_forward import walk_forward_splits
+from trading_bot.backtest.metrics import period_returns
+from trading_bot.backtest.validation import (
+    GateResult,
+    TrialLog,
+    data_fingerprint,
+    deflated_sharpe_ratio,
+    evaluate_gates,
+    probability_of_backtest_overfitting,
+)
+from trading_bot.backtest.walk_forward import run_sweep, walk_forward
 from trading_bot.config.loader import Config, ConfigError, load_config
 from trading_bot.data.cache import CandleCache
 from trading_bot.data.csv_loader import FORMATS, load_csv
 from trading_bot.data.schema import SchemaError
-from trading_bot.execution import build_adapter
+from trading_bot.execution import ADAPTERS, build_adapter
 from trading_bot.execution.live_guard import LiveTradingRefused, assert_live_trading_allowed
 from trading_bot.execution.paper import PaperEngine, live_candle_feed
 from trading_bot.logging_setup import setup_logging
 from trading_bot.records.tax import TradeLedger, schedule_vda_frame
-from trading_bot.reporting.report import REPORT_FILE, format_metrics, load_run, write_report
+from trading_bot.reporting.report import REPORT_FILE, format_gates, format_metrics, load_run, write_report
 from trading_bot.strategies import STRATEGIES
 
 logger = logging.getLogger(__name__)
@@ -49,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch = commands.add_parser("fetch-data", help="Download public OHLCV candles into the local cache (no keys)")
     fetch.add_argument("--symbol", action="append", required=True, help="e.g. BTC/INR (repeatable)")
     fetch.add_argument("--timeframe", help="Candle size, e.g. 1m, 15m, 1h, 1d (default: data.timeframe)")
-    fetch.add_argument("--exchange", help="Adapter name (default: data.exchange)")
+    fetch.add_argument("--exchange", help="Adapter name (default: the symbol's own exchange, else data.exchange)")
     fetch.add_argument("--limit", type=int, default=1000, help="Number of candles to fetch (default: 1000)")
     fetch.add_argument("--since", help="ISO date/time (UTC) to start from; default is the most recent candles")
     fetch.set_defaults(handler=_cmd_fetch_data)
@@ -61,7 +71,12 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=2,
         type=int,
         metavar=("TRAIN", "TEST"),
-        help="Report in-sample vs out-of-sample metrics over rolling windows of TRAIN/TEST candles",
+        help="Walk-forward validation over folds of TRAIN/TEST candles, sweeping the config's 'sweeps' grid",
+    )
+    backtest.add_argument("--anchored", action="store_true", help="Walk-forward: expanding train window (default: rolling)")
+    backtest.add_argument("--embargo", type=int, default=0, help="Walk-forward: candles dropped between train and test")
+    backtest.add_argument(
+        "--cost-multiplier", type=float, help="Scale fees and slippage, e.g. 2 for a cost-stress run (default: config)"
     )
     backtest.set_defaults(handler=_cmd_backtest)
 
@@ -107,13 +122,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _cmd_fetch_data(args: argparse.Namespace, config: Config) -> int:
-    exchange = args.exchange or config.data.exchange
     timeframe = args.timeframe or config.data.timeframe
-    adapter = build_adapter(exchange)
     cache = CandleCache(config.data.cache_dir)
     since = pd.Timestamp(args.since, tz="UTC") if args.since else None
     for symbol in args.symbol:
-        candles = adapter.fetch_ohlcv(symbol, timeframe, limit=args.limit, since=since)
+        venue = config.spec(symbol).exchange
+        exchange = args.exchange or (venue if venue in ADAPTERS else config.data.exchange)
+        candles = build_adapter(exchange).fetch_ohlcv(symbol, timeframe, limit=args.limit, since=since)
         if candles.empty:
             print(f"{symbol}: no candles returned by {exchange}")
             continue
@@ -128,12 +143,30 @@ def _cmd_fetch_data(args: argparse.Namespace, config: Config) -> int:
 def _cmd_backtest(args: argparse.Namespace, config: Config) -> int:
     strategy = args.strategy or config.strategy
     timeframe = args.timeframe or config.data.timeframe
+    if args.cost_multiplier is not None:
+        if args.cost_multiplier < 1:
+            raise ConfigError("--cost-multiplier must be >= 1")
+        config = dataclasses.replace(
+            config, backtest=dataclasses.replace(config.backtest, cost_multiplier=args.cost_multiplier)
+        )
     data = _load_data(args, config, timeframe)
     if args.walk_forward:
         return _walk_forward(args, config, data, strategy, timeframe)
     ledger = TradeLedger(config)
     result = run_backtest(config, data, strategy, timeframe, fill_listeners=(ledger.record,))
-    _finish_run(args, config, result, ledger, "backtest", strategy, timeframe, data)
+    returns = period_returns(result.equity_curve)
+    trials = TrialLog(config.validation.trial_log)
+    data_id = data_fingerprint(data)
+    trials.record(strategy, args.symbol, timeframe, data_id, _trial_params(config, strategy, {}), returns)
+    n_trials, trial_variance = trials.stats(strategy, args.symbol, timeframe, data_id)
+    gates = evaluate_gates(
+        result.metrics,
+        config.validation,
+        deflated_sharpe_ratio(returns, n_trials, trial_variance),
+        n_trials,
+        out_of_sample=False,
+    )
+    _finish_run(args, config, result, ledger, "backtest", strategy, timeframe, data, gates)
     return 0
 
 
@@ -220,8 +253,9 @@ def _finish_run(
     strategy: str,
     timeframe: str,
     data: dict[str, pd.DataFrame],
+    gates: list[GateResult] | None = None,
 ) -> None:
-    """Write report + tax records for a run and print the metrics."""
+    """Write report + tax records for a run and print the metrics (and gates, if any)."""
     run_id = f"{mode}-{strategy}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     out_dir = Path(args.out) if args.out else Path(config.reports_dir) / run_id
     records_dir = Path(config.records_dir) / run_id
@@ -231,40 +265,90 @@ def _finish_run(
         "Symbols": ", ".join(args.symbol),
         "Timeframe": timeframe,
         "Candles": ", ".join(f"{symbol}: {len(candles)}" for symbol, candles in data.items()) or "live feed",
-        "Fees / slippage (bps)": f"{config.backtest.fee_bps:g} / {config.backtest.slippage_bps:g}",
+        "Costs": _cost_summary(config, args.symbol),
     }
-    report_path = write_report(result, out_dir, f"{mode.capitalize()} report: {strategy}", context)
+    report_path = write_report(result, out_dir, f"{mode.capitalize()} report: {strategy}", context, gates)
     ledger_path = ledger.export_csv(records_dir / TAX_LEDGER_FILE)
     schedule_vda_frame(result.trades, config).to_csv(records_dir / SCHEDULE_VDA_FILE, index=False)
 
     print(f"\n=== {mode.upper()} METRICS ({strategy}, {result.currency}) ===")
     print(format_metrics(result.metrics))
     print(f"Open positions at end : {len(result.open_positions)}")
+    if gates:
+        print(f"\n=== PROMOTION GATES ===\n{format_gates(gates)}")
     print(f"\nReport      : {report_path}")
     print(f"Tax records : {ledger_path.parent}/ ({TAX_LEDGER_FILE}, {SCHEDULE_VDA_FILE})")
+
+
+def _cost_summary(config: Config, symbols: list[str]) -> str:
+    """Describe the fee and slippage assumptions per symbol for the report header."""
+    backtest = config.backtest
+    parts = []
+    for symbol in symbols:
+        spec = config.spec(symbol)
+        fee = spec.fee_bps if spec.fee_bps is not None else backtest.fee_bps
+        slippage = spec.slippage_bps if spec.slippage_bps is not None else backtest.slippage_bps
+        parts.append(f"{symbol} fee {fee:g} bps + slippage {slippage:g} bps per fill")
+    return f"{'; '.join(parts)}; GST {backtest.gst_pct_on_fees:g}% on fees; cost multiplier {backtest.cost_multiplier:g}x"
+
+
+def _trial_params(config: Config, strategy: str, overrides: dict[str, object]) -> dict[str, object]:
+    """Everything that defines a trial: strategy parameters, overrides and the cost multiplier."""
+    return {**config.strategies.get(strategy, {}), **overrides, "cost_multiplier": config.backtest.cost_multiplier}
 
 
 def _walk_forward(
     args: argparse.Namespace, config: Config, data: dict[str, pd.DataFrame], strategy: str, timeframe: str
 ) -> int:
-    """Print in-sample vs out-of-sample metrics for each rolling window (no parameter fitting)."""
-    if len(data) != 1:
-        raise ConfigError("--walk-forward supports a single --symbol")
-    symbol, candles = next(iter(data.items()))
+    """Sweep the configured grid, walk forward, and judge the stitched out-of-sample result."""
     train_size, test_size = args.walk_forward
-    windows = walk_forward_splits(candles, train_size, test_size)
-    if not windows:
-        raise ConfigError(f"Not enough candles ({len(candles)}) for train={train_size} + test={test_size}")
-    print(f"\n=== WALK-FORWARD ({strategy}, {symbol}, {len(windows)} folds) ===")
-    print(f"{'fold':>4} {'test start (UTC)':<20} {'train ret%':>10} {'test ret%':>10} {'test sharpe':>11} {'test trades':>11}")
-    for window in windows:
-        train = run_backtest(config, {symbol: window.train}, strategy, timeframe).metrics
-        test = run_backtest(config, {symbol: window.test}, strategy, timeframe).metrics
-        print(
-            f"{window.index:>4} {window.test['timestamp'].iloc[0]:%Y-%m-%d %H:%M}     "
-            f"{train['total_return_pct']:>10.2f} {test['total_return_pct']:>10.2f} "
-            f"{test['sharpe_ratio']:>11.2f} {test['trade_count']:>11.0f}"
+    grid = config.sweeps.get(strategy, {})
+    sweep = run_sweep(config, data, strategy, timeframe, grid)
+    trials = TrialLog(config.validation.trial_log)
+    data_id = data_fingerprint(data)
+    for position, combination in enumerate(sweep.params):
+        trials.record(
+            strategy, args.symbol, timeframe, data_id, _trial_params(config, strategy, combination), sweep.returns[position]
         )
+    report = walk_forward(sweep, config.account.starting_equity, train_size, test_size, args.anchored, args.embargo)
+    n_trials, trial_variance = trials.stats(strategy, args.symbol, timeframe, data_id)
+    gates = evaluate_gates(
+        report.metrics,
+        config.validation,
+        deflated_sharpe_ratio(report.returns, n_trials, trial_variance),
+        n_trials,
+        out_of_sample=True,
+        pbo=probability_of_backtest_overfitting(sweep.returns, config.validation.pbo_blocks),
+        wfe=report.efficiency,
+        positive_neighbour_share=sweep.positive_neighbour_share(),
+    )
+    currency = sweep.results[0].currency
+    result = BacktestResult(report.equity_curve, report.trades, [], [], report.metrics, currency)
+    run_id = f"walkforward-{strategy}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    out_dir = Path(args.out) if args.out else Path(config.reports_dir) / run_id
+    context = {
+        "Mode": "walk-forward (stitched out-of-sample)",
+        "Strategy": strategy,
+        "Symbols": ", ".join(args.symbol),
+        "Timeframe": timeframe,
+        "Folds": f"{len(report.folds)} {'anchored' if args.anchored else 'rolling'}, train {train_size} / "
+        f"test {test_size} candles, embargo {args.embargo}",
+        "Parameter sets swept": f"{len(sweep.params)} ({', '.join(grid) or 'configured parameters only'})",
+        "Costs": _cost_summary(config, args.symbol),
+    }
+    report_path = write_report(result, out_dir, f"Walk-forward report: {strategy}", context, gates, report.folds)
+
+    print(f"\n=== WALK-FORWARD ({strategy}, {len(report.folds)} folds, {len(sweep.params)} parameter set(s)) ===")
+    print(f"{'fold':>4} {'test start (UTC)':<17} {'IS ret%':>8} {'OOS ret%':>9}  parameters")
+    for fold in report.folds:
+        print(
+            f"{fold.index:>4} {fold.test_start:%Y-%m-%d %H:%M}  {fold.in_sample_return_pct:>8.2f} "
+            f"{fold.out_of_sample_return_pct:>9.2f}  {fold.params or 'configured'}"
+        )
+    print(f"\n=== STITCHED OUT-OF-SAMPLE METRICS ({result.currency}) ===")
+    print(format_metrics(report.metrics))
+    print(f"\n=== PROMOTION GATES ===\n{format_gates(gates)}")
+    print(f"\nReport      : {report_path}")
     return 0
 
 

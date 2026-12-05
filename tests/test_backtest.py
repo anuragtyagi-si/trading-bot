@@ -257,13 +257,17 @@ def test_metrics_with_no_trades_are_zero_not_nan():
 
 
 def test_walk_forward_windows_are_contiguous_and_never_overlap_train_with_test(synthetic_candles):
-    windows = walk_forward_splits(synthetic_candles, train_size=200, test_size=100)
+    rows = len(synthetic_candles)
+    windows = walk_forward_splits(rows, train_size=200, test_size=100)
 
     assert len(windows) == 4  # (600 - 200) / 100
     for number, window in enumerate(windows):
-        assert (len(window.train), len(window.test)) == (200, 100)
-        assert window.train["timestamp"].iloc[-1] < window.test["timestamp"].iloc[0]
-        assert window.test["timestamp"].iloc[0] == synthetic_candles["timestamp"][200 + 100 * number]
-    assert walk_forward_splits(synthetic_candles, 500, 200) == []
+        assert window.train == (100 * number, 200 + 100 * number)
+        assert window.test == (200 + 100 * number, 300 + 100 * number)
+    assert walk_forward_splits(rows, 500, 200) == []
     with pytest.raises(ValueError):
-        walk_forward_splits(synthetic_candles, 0, 10)
+        walk_forward_splits(rows, 0, 10)
+
+    anchored = walk_forward_splits(rows, 200, 100, anchored=True, embargo=10)
+    assert [window.train for window in anchored] == [(0, 200), (0, 300), (0, 400)]
+    assert all(window.test[0] - window.train[1] == 10 for window in anchored)

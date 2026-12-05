@@ -15,11 +15,12 @@ from typing import Any, TypeVar
 import yaml
 
 from trading_bot.instruments.sessions import AlwaysOpenCalendar, SessionCalendar, WeeklySessionCalendar
-from trading_bot.instruments.specs import ALWAYS_OPEN_SESSION, ContractSpec
+from trading_bot.instruments.specs import ALWAYS_OPEN_SESSION, TAX_REGIMES, ContractSpec
 
 T = TypeVar("T")
 
 MODES = ("paper", "live")
+MAX_RISK_PER_TRADE_CEILING_PCT = 2.0
 SECRET_KEY_HINTS = ("api_key", "api_secret", "secret", "password", "access_token")
 
 
@@ -54,14 +55,40 @@ class DataConfig:
 
 
 @dataclass(frozen=True)
-class RiskConfig:
-    """Risk limits. Percentages are expressed in percent of equity."""
+class DrawdownStep:
+    """From ``drawdown_pct`` below peak equity, new-trade risk is scaled by ``risk_multiplier``."""
 
-    risk_per_trade_pct: float = 1.0
-    max_risk_per_trade_pct: float = 2.0
+    drawdown_pct: float
+    risk_multiplier: float
+
+
+@dataclass(frozen=True)
+class RiskConfig:
+    """Risk limits. Percentages are percent of equity; a limit of 0 disables that check.
+
+    Defaults follow ``docs/research/risk-architecture-chatgpt.md`` section 6 (conservative
+    settings for an unproven system).
+    """
+
+    risk_per_trade_pct: float = 0.5
+    max_risk_per_trade_pct: float = 1.0
     max_concurrent_positions: int = 3
-    max_daily_loss_pct: float = 3.0
-    max_drawdown_pct: float = 15.0
+    max_daily_loss_pct: float = 2.0
+    max_weekly_loss_pct: float = 4.0
+    max_drawdown_pct: float = 10.0
+    stop_new_trades_drawdown_pct: float = 7.5
+    drawdown_response: tuple[DrawdownStep, ...] = (DrawdownStep(3.0, 0.5), DrawdownStep(5.0, 0.25))
+    max_aggregate_open_risk_pct: float = 1.5
+    max_cluster_risk_pct: float = 1.0
+    max_trades_per_day: int = 5
+    max_trades_per_instrument_per_day: int = 2
+    min_minutes_between_trades: float = 30.0
+    cooldown_consecutive_losses: int = 3
+    cooldown_minutes: float = 120.0
+    min_reward_to_risk: float = 1.5
+    include_costs_in_risk: bool = True
+    kelly_fraction: float = 0.25
+    kelly_min_trades: int = 30
     max_leverage: float = 1.0
     flatten_on_halt: bool = True
     kill_switch_file: str = "KILL_SWITCH"
@@ -74,8 +101,35 @@ class BacktestConfig:
 
     fee_bps: float = 10.0
     slippage_bps: float = 5.0
-    history_window: int = 500
+    gst_pct_on_fees: float = 18.0
+    cost_multiplier: float = 1.0
+    stress_slippage_mult: float = 5.0
+    stress_range_ratio: float = 2.0
+    history_window: int = 1500
     tds_reduces_equity: bool = True
+    vda_tax_rate_pct: float = 31.2
+
+
+@dataclass(frozen=True)
+class ValidationConfig:
+    """Promotion gates applied to every report (``docs/research`` strategy and methodology packs).
+
+    A strategy that fails or has not run any gate is flagged and must not be promoted
+    to paper or live trading.
+    """
+
+    min_dsr: float = 0.95
+    max_pbo: float = 0.20
+    min_wfe: float = 0.50
+    min_oos_sharpe: float = 0.7
+    max_drawdown_pct: float = 20.0
+    min_trades: int = 150
+    min_t_stat: float = 3.0
+    min_post_tax_profit_factor: float = 1.25
+    max_cost_drag_pct: float = 40.0
+    min_positive_neighbour_share: float = 0.5
+    pbo_blocks: int = 8
+    trial_log: str = "reports/trial_log.csv"
 
 
 @dataclass(frozen=True)
@@ -109,6 +163,8 @@ class Config:
     risk: RiskConfig = field(default_factory=RiskConfig)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     paper: PaperConfig = field(default_factory=PaperConfig)
+    validation: ValidationConfig = field(default_factory=ValidationConfig)
+    sweeps: dict[str, dict[str, list[Any]]] = field(default_factory=dict)
     records_dir: str = "records"
     reports_dir: str = "reports"
     logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -126,10 +182,6 @@ class Config:
     def calendar(self, symbol: str) -> SessionCalendar:
         """Return the session calendar governing ``symbol``."""
         return self.sessions[self.spec(symbol).session]
-
-    def strategy_params(self, name: str) -> dict[str, Any]:
-        """Return the parameter mapping configured for strategy ``name``."""
-        return dict(self.strategies.get(name, {}))
 
 
 def default_config_path() -> Path:
@@ -164,9 +216,11 @@ def parse_config(raw: dict[str, Any]) -> Config:
         data=_build(DataConfig, _section(raw, "data"), "data"),
         strategy=str(raw.get("strategy", "ema_trend")),
         strategies={name: dict(params or {}) for name, params in _section(raw, "strategies").items()},
-        risk=_build(RiskConfig, _section(raw, "risk"), "risk"),
+        risk=_parse_risk(_section(raw, "risk")),
         backtest=_build(BacktestConfig, _section(raw, "backtest"), "backtest"),
         paper=_build(PaperConfig, _section(raw, "paper"), "paper"),
+        validation=_build(ValidationConfig, _section(raw, "validation"), "validation"),
+        sweeps=_parse_sweeps(_section(raw, "sweeps")),
         records_dir=str(_section(raw, "records").get("output_dir", "records")),
         reports_dir=str(_section(raw, "reporting").get("output_dir", "reports")),
         logging=_build(LoggingConfig, _section(raw, "logging"), "logging"),
@@ -194,6 +248,28 @@ def _build(cls: type[T], values: dict[str, Any], section: str) -> T:
         return cls(**values)
     except TypeError as exc:
         raise ConfigError(f"Invalid '{section}' section: {exc}") from exc
+
+
+def _parse_risk(raw: dict[str, Any]) -> RiskConfig:
+    values = dict(raw)
+    if "drawdown_response" in values:
+        steps = values["drawdown_response"] or []
+        try:
+            values["drawdown_response"] = tuple(
+                sorted((DrawdownStep(**step) for step in steps), key=lambda step: step.drawdown_pct)
+            )
+        except TypeError as exc:
+            raise ConfigError(f"risk.drawdown_response: {exc}") from exc
+    return _build(RiskConfig, values, "risk")
+
+
+def _parse_sweeps(raw: dict[str, Any]) -> dict[str, dict[str, list[Any]]]:
+    sweeps: dict[str, dict[str, list[Any]]] = {}
+    for strategy, grid in raw.items():
+        if not isinstance(grid, dict) or not all(isinstance(values, list) and values for values in grid.values()):
+            raise ConfigError(f"sweeps.{strategy} must map parameter names to non-empty lists")
+        sweeps[strategy] = {str(name): list(values) for name, values in grid.items()}
+    return sweeps
 
 
 def _reject_inline_secrets(node: Any, path: str = "") -> None:
@@ -251,6 +327,10 @@ def _parse_instruments(raw: dict[str, Any], sessions: dict[str, SessionCalendar]
                 raise ConfigError(f"instruments.{symbol}.{attr} must be > 0")
         if spec.tds_bps < 0:
             raise ConfigError(f"instruments.{symbol}.tds_bps must be >= 0")
+        if spec.tax_regime not in TAX_REGIMES:
+            raise ConfigError(f"instruments.{symbol}.tax_regime must be one of {TAX_REGIMES}")
+        if spec.funding_interval_hours < 0:
+            raise ConfigError(f"instruments.{symbol}.funding_interval_hours must be >= 0")
         instruments[symbol] = spec
     return instruments
 
@@ -265,17 +345,44 @@ def _validate(config: Config) -> None:
     risk = config.risk
     if not 0 < risk.risk_per_trade_pct <= risk.max_risk_per_trade_pct:
         raise ConfigError("risk: need 0 < risk_per_trade_pct <= max_risk_per_trade_pct")
-    if risk.max_risk_per_trade_pct > 5:
-        raise ConfigError("risk.max_risk_per_trade_pct above 5% is refused")
+    if risk.max_risk_per_trade_pct > MAX_RISK_PER_TRADE_CEILING_PCT:
+        raise ConfigError(f"risk.max_risk_per_trade_pct above {MAX_RISK_PER_TRADE_CEILING_PCT:g}% is refused")
     if risk.max_concurrent_positions < 1:
         raise ConfigError("risk.max_concurrent_positions must be >= 1")
     for name in ("max_daily_loss_pct", "max_drawdown_pct"):
         if not 0 < getattr(risk, name) < 100:
             raise ConfigError(f"risk.{name} must be between 0 and 100")
+    for name in (
+        "max_weekly_loss_pct",
+        "stop_new_trades_drawdown_pct",
+        "max_aggregate_open_risk_pct",
+        "max_cluster_risk_pct",
+        "max_trades_per_day",
+        "max_trades_per_instrument_per_day",
+        "min_minutes_between_trades",
+        "cooldown_consecutive_losses",
+        "cooldown_minutes",
+        "min_reward_to_risk",
+        "kelly_min_trades",
+    ):
+        if getattr(risk, name) < 0:
+            raise ConfigError(f"risk.{name} must be >= 0")
+    if not 0 <= risk.kelly_fraction <= 0.5:
+        raise ConfigError("risk.kelly_fraction must be between 0 (disabled) and 0.5 (half Kelly)")
+    if any(not 0 < step.risk_multiplier <= 1 or step.drawdown_pct <= 0 for step in risk.drawdown_response):
+        raise ConfigError("risk.drawdown_response: need drawdown_pct > 0 and 0 < risk_multiplier <= 1")
     if risk.max_leverage <= 0:
         raise ConfigError("risk.max_leverage must be > 0")
-    if config.backtest.fee_bps < 0 or config.backtest.slippage_bps < 0:
+    backtest = config.backtest
+    if backtest.fee_bps < 0 or backtest.slippage_bps < 0:
         raise ConfigError("backtest.fee_bps and backtest.slippage_bps must be >= 0")
+    if backtest.cost_multiplier < 1 or backtest.stress_slippage_mult < 1 or backtest.gst_pct_on_fees < 0:
+        raise ConfigError("backtest: cost_multiplier and stress_slippage_mult must be >= 1, gst_pct_on_fees >= 0")
+    if config.validation.pbo_blocks < 2 or config.validation.pbo_blocks % 2:
+        raise ConfigError("validation.pbo_blocks must be an even number >= 2")
+    unknown_sweeps = set(config.sweeps) - set(config.strategies)
+    if unknown_sweeps:
+        raise ConfigError(f"sweeps defined for unconfigured strategies: {', '.join(sorted(unknown_sweeps))}")
     if config.backtest.history_window < 2:
         raise ConfigError("backtest.history_window must be >= 2")
     if config.strategy not in config.strategies:

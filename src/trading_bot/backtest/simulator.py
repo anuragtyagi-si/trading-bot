@@ -4,11 +4,17 @@ Timeline for a candle ``t`` of one symbol:
 
 1. Orders queued on candle ``t-1`` fill at the open of ``t`` (slippage, fees, tick rounding).
 2. Stops and targets of open positions are checked against the range of ``t``.
-3. The position is marked at the close of ``t``; risk limits are updated.
+3. Perpetuals accrue funding for ``t``; the position is marked at the close of ``t`` and
+   risk limits are updated.
 4. The strategy sees candles up to and including ``t`` and may queue an order for ``t+1``.
 
 Steps 1-2 are skipped when the instrument's session calendar says ``t`` is not tradable,
 so nothing fills outside e.g. MCX hours; queued orders simply wait for the next session.
+
+Cost model (``docs/research/quant-methodology-gemini.md`` section 1.6): per-venue fees plus
+GST, adverse slippage that widens after a high-range candle, funding on perpetuals, 1%
+TDS on VDA sells, and an estimated VDA income tax per winning trade for the post-tax
+ledger. ``backtest.cost_multiplier`` scales fees and slippage for cost-stress runs.
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ import pandas as pd
 
 from trading_bot.backtest.models import Fill, OrderAction, PendingOrder, Position, Trade
 from trading_bot.config.loader import Config, ConfigError
-from trading_bot.data.schema import timeframe_to_timedelta
+from trading_bot.data.schema import FUNDING_COLUMN, timeframe_to_timedelta
 from trading_bot.instruments.specs import ContractSpec
 from trading_bot.risk.manager import RiskManager, TradeProposal
 from trading_bot.strategies.base import Side, Signal, Strategy
@@ -29,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 FillListener = Callable[[Fill], None]
 BPS = 10_000
+STRESS_LOOKBACK = 50
+EXIT_SIDES: dict[Side, tuple[int, ...]] = {Side.FLAT: (1, -1), Side.EXIT_LONG: (1,), Side.EXIT_SHORT: (-1,)}
 
 
 class Simulator:
@@ -67,6 +75,7 @@ class Simulator:
         self._last_price: dict[str, float] = {}
         self._equity_points: dict[pd.Timestamp, float] = {}
         self._order_count = 0
+        self._stressed: dict[str, bool] = {}
 
     @property
     def equity(self) -> float:
@@ -92,7 +101,10 @@ class Simulator:
             self._fill_pending(spec, candle)
             self._check_protective_exits(spec, candle)
         self._last_price[symbol] = float(candle["close"])
+        self._accrue_funding(spec, candle)
         self._trail_stop(symbol)
+        self._apply_time_stop(symbol, timestamp)
+        self._stressed[symbol] = self._is_stressed(history)
 
         equity = self.equity
         self.risk.update(equity, timestamp)
@@ -111,8 +123,8 @@ class Simulator:
             return
         timestamp: pd.Timestamp = candle["timestamp"]
         position = self.positions.get(symbol)
-        if signal.side is Side.FLAT:
-            if position is not None:
+        if signal.side in EXIT_SIDES:
+            if position is not None and position.side in EXIT_SIDES[signal.side]:
                 self._queue_close(position, f"signal exit: {signal.reason}", timestamp)
             return
         direction = 1 if signal.side is Side.BUY else -1
@@ -129,12 +141,21 @@ class Simulator:
         equity = self.equity
         quantity = 0.0
         if signal.stop is not None:
-            sized = self.risk.size_position(equity, entry_estimate, signal.stop, spec)
+            sized = self.risk.size_position(equity, entry_estimate, signal.stop, spec, self._round_trip_cost_bps(spec))
             quantity = spec.round_quantity(sized * signal.size_hint)
-        proposal = TradeProposal(spec.symbol, direction, quantity, entry_estimate, signal.stop)
-        decision = self.risk.pre_trade_check(proposal, spec, equity, self._positions_staying_open())
+        proposal = TradeProposal(spec.symbol, direction, quantity, entry_estimate, signal.stop, signal.target)
+        decision = self.risk.pre_trade_check(
+            proposal,
+            spec,
+            equity,
+            self._positions_staying_open(),
+            timestamp=candle["timestamp"],
+            open_risk=self._open_risk(),
+            cluster_risk=self._open_risk(spec.risk_cluster) if spec.risk_cluster else 0.0,
+        )
         if not decision.approved:
             return
+        self.risk.record_entry(spec.symbol, candle["timestamp"])
         order = PendingOrder(
             symbol=spec.symbol,
             action=OrderAction.OPEN,
@@ -145,8 +166,49 @@ class Simulator:
             stop=signal.stop,
             target=signal.target,
             trail_distance=signal.trail_distance,
+            max_bars=signal.max_bars,
         )
         self._pending.setdefault(spec.symbol, []).append(order)
+
+    def _open_risk(self, cluster: str | None = None) -> float:
+        """Planned loss still at risk in open positions and queued entries (optionally one cluster)."""
+        total = 0.0
+        for position in self.positions.values():
+            spec = self.config.spec(position.symbol)
+            if position.stop is not None and (cluster is None or spec.risk_cluster == cluster):
+                distance = (position.entry_price - position.stop) * position.side
+                total += max(0.0, distance) * position.quantity * spec.contract_multiplier
+        for symbol, orders in self._pending.items():
+            spec = self.config.spec(symbol)
+            if cluster is not None and spec.risk_cluster != cluster:
+                continue
+            for order in orders:
+                if order.action is OrderAction.OPEN and order.stop is not None:
+                    distance = abs(self._last_price[symbol] - order.stop)
+                    total += distance * order.quantity * spec.contract_multiplier
+        return total
+
+    def _round_trip_cost_bps(self, spec: ContractSpec) -> float:
+        """Expected entry + exit cost in bps of notional (fees with GST, slippage, TDS on the sell leg)."""
+        fee_with_gst = self._fee_bps(spec) * (1 + self.config.backtest.gst_pct_on_fees / 100)
+        return 2 * (fee_with_gst + self._slippage_bps(spec, stressed=False)) + spec.tds_bps
+
+    def _fee_bps(self, spec: ContractSpec) -> float:
+        base = spec.fee_bps if spec.fee_bps is not None else self.config.backtest.fee_bps
+        return base * self.config.backtest.cost_multiplier
+
+    def _slippage_bps(self, spec: ContractSpec, stressed: bool) -> float:
+        base = spec.slippage_bps if spec.slippage_bps is not None else self.config.backtest.slippage_bps
+        stress = self.config.backtest.stress_slippage_mult if stressed else 1.0
+        return base * self.config.backtest.cost_multiplier * stress
+
+    def _is_stressed(self, history: pd.DataFrame) -> bool:
+        """True when the just-closed candle's range exceeds a multiple of the recent median range."""
+        ranges = (history["high"] - history["low"]).tail(STRESS_LOOKBACK + 1)
+        if len(ranges) <= STRESS_LOOKBACK:
+            return False
+        median = float(ranges.iloc[:-1].median())
+        return median > 0 and float(ranges.iloc[-1]) > self.config.backtest.stress_range_ratio * median
 
     def _positions_staying_open(self) -> int:
         closing = sum(
@@ -193,7 +255,7 @@ class Simulator:
             )
             return
         price = self._execution_price(spec, open_price, buying=order.side > 0, slippage=True)
-        fill = self._record_fill(spec, timestamp, order.side, order.quantity, price, True, order.reason)
+        fill = self._record_fill(spec, timestamp, order.side, order.quantity, price, True, order.reason, open_price)
         self.positions[spec.symbol] = Position(
             symbol=spec.symbol,
             side=order.side,
@@ -206,6 +268,14 @@ class Simulator:
             target=order.target,
             trail_distance=order.trail_distance,
             strategy=fill.strategy,
+            entry_gst=fill.gst,
+            entry_slippage=fill.slippage,
+            max_bars=order.max_bars,
+            initial_risk=(
+                (price - order.stop) * order.side * order.quantity * spec.contract_multiplier
+                if order.stop is not None
+                else 0.0
+            ),
         )
 
     def _close(
@@ -218,12 +288,15 @@ class Simulator:
         slippage: bool,
     ) -> None:
         price = self._execution_price(spec, raw_price, buying=position.side < 0, slippage=slippage)
-        fill = self._record_fill(spec, timestamp, -position.side, position.quantity, price, False, reason)
+        fill = self._record_fill(spec, timestamp, -position.side, position.quantity, price, False, reason, raw_price)
         gross = (price - position.entry_price) * position.quantity * spec.contract_multiplier * position.side
         self.cash += gross
         fees = position.entry_fee + fill.fee
+        gst = position.entry_gst + fill.gst
         tds = position.entry_tds + fill.tds
         charged_tds = tds if self.config.backtest.tds_reduces_equity else 0.0
+        before_tax = gross - fees - gst - position.funding
+        estimated_tax = max(0.0, gross) * self.config.backtest.vda_tax_rate_pct / 100 if spec.is_vda else 0.0
         trade = Trade(
             symbol=spec.symbol,
             side="LONG" if position.side > 0 else "SHORT",
@@ -235,12 +308,19 @@ class Simulator:
             gross_pnl=gross,
             fees=fees,
             tds=tds,
-            net_pnl=gross - fees - charged_tds,
+            net_pnl=before_tax - charged_tds,
             exit_reason=reason,
             strategy=position.strategy,
+            gst=gst,
+            funding=position.funding,
+            slippage=position.entry_slippage + fill.slippage,
+            initial_risk=position.initial_risk,
+            estimated_tax=estimated_tax,
+            post_tax_pnl=before_tax - estimated_tax,
         )
         self.trades.append(trade)
         del self.positions[spec.symbol]
+        self.risk.record_trade(trade.net_pnl, trade.initial_risk, timestamp)
         logger.info(
             "position closed",
             extra={
@@ -261,11 +341,13 @@ class Simulator:
         price: float,
         is_entry: bool,
         reason: str,
+        raw_price: float,
     ) -> Fill:
         notional = spec.notional(quantity, price)
-        fee = notional * self.config.backtest.fee_bps / BPS
+        fee = notional * self._fee_bps(spec) / BPS
+        gst = fee * self.config.backtest.gst_pct_on_fees / 100
         tds = notional * spec.tds_bps / BPS if side < 0 else 0.0
-        self.cash -= fee
+        self.cash -= fee + gst
         if self.config.backtest.tds_reduces_equity:
             self.cash -= tds
         self._order_count += 1
@@ -282,6 +364,8 @@ class Simulator:
             reason=reason,
             strategy=self.strategies[spec.symbol].name,
             mode=self.mode,
+            gst=gst,
+            slippage=spec.notional(quantity, abs(price - raw_price)),
         )
         self.fills.append(fill)
         logger.info(
@@ -305,7 +389,7 @@ class Simulator:
     def _execution_price(self, spec: ContractSpec, raw_price: float, buying: bool, slippage: bool) -> float:
         """Apply adverse slippage, then round to the tick grid against the trader."""
         if slippage:
-            shift = self.config.backtest.slippage_bps / BPS
+            shift = self._slippage_bps(spec, self._stressed.get(spec.symbol, False)) / BPS
             raw_price *= 1 + shift if buying else 1 - shift
         return spec.round_price(raw_price, adverse_for_buy=buying)
 
@@ -325,6 +409,27 @@ class Simulator:
         elif position.target is not None and (high >= position.target if long else low <= position.target):
             limit = max(open_price, position.target) if long else min(open_price, position.target)
             self._close(spec, position, limit, timestamp, "target", False)
+
+    def _accrue_funding(self, spec: ContractSpec, candle: pd.Series) -> None:
+        """Charge (or credit) perpetual funding for the candle: longs pay a positive rate."""
+        position = self.positions.get(spec.symbol)
+        if position is None or not spec.is_perpetual:
+            return
+        rate_pct = float(candle.get(FUNDING_COLUMN, spec.default_funding_rate_pct))
+        intervals = self.timeframe / pd.Timedelta(hours=spec.funding_interval_hours)
+        notional = spec.notional(position.quantity, float(candle["close"]))
+        payment = position.side * notional * rate_pct / 100 * intervals
+        position.funding += payment
+        self.cash -= payment
+
+    def _apply_time_stop(self, symbol: str, timestamp: pd.Timestamp) -> None:
+        """Count the candle towards the position's time stop and queue an exit when it expires."""
+        position = self.positions.get(symbol)
+        if position is None or position.max_bars is None:
+            return
+        position.bars_held += 1
+        if position.bars_held >= position.max_bars and not self._pending.get(symbol):
+            self._queue_close(position, f"time stop: {position.max_bars} candles", timestamp)
 
     def _trail_stop(self, symbol: str) -> None:
         """Ratchet the trailing stop using the just-closed candle; it applies from the next one."""

@@ -16,14 +16,18 @@ from test_backtest import BUY_THEN_EXIT, ROUND_TRIP
 
 EXPECTED_LEDGER_COLUMNS = [
     "timestamp_ist",
+    "timestamp_utc",
+    "financial_year",
     "exchange",
     "instrument",
     "asset_class",
+    "tax_regime",
     "side",
     "quantity",
     "price",
     "gross_value",
     "fees",
+    "gst_amount",
     "tds_amount",
     "net_value",
     "currency",
@@ -35,17 +39,21 @@ EXPECTED_LEDGER_COLUMNS = [
 
 EXPECTED_SCHEDULE_VDA_COLUMNS = [
     "sl_no",
+    "financial_year",
     "instrument",
     "exchange",
     "date_of_acquisition",
     "date_of_transfer",
     "head_of_income",
+    "tax_treatment",
     "quantity",
     "cost_of_acquisition",
     "consideration_received",
     "income_from_transfer",
     "tds_deducted_194s",
     "fees_not_deductible",
+    "gst_not_deductible",
+    "funding_paid",
     "currency",
 ]
 

@@ -10,7 +10,9 @@ import pytest
 from trading_bot.backtest import run_backtest
 from trading_bot.backtest.feed import replay_feed
 from trading_bot.config import ConfigError
+from trading_bot.data.cache import CandleCache
 from trading_bot.execution import (
+    DeltaIndiaAdapter,
     ADAPTERS,
     CoinDCXAdapter,
     ExchangeAdapter,
@@ -175,7 +177,7 @@ def test_mcx_contract_specs_are_configurable(make_config):
 
 
 def test_adapter_registry_is_india_first():
-    assert set(ADAPTERS) == {"coindcx", "coinswitch", "zebpay", "kite_mcx"}
+    assert set(ADAPTERS) == {"delta_india", "coindcx", "coinswitch", "zebpay", "kite_mcx"}
     for name in ADAPTERS:
         assert isinstance(build_adapter(name), ExchangeAdapter)
     with pytest.raises(ValueError, match="Unknown exchange"):
@@ -229,6 +231,43 @@ def test_coindcx_rest_market_data_is_parsed_into_unified_schema(monkeypatch):
         adapter.pair_code("DOGE/INR")
     with pytest.raises(ValueError, match="public candles support"):
         adapter.fetch_ohlcv("BTC/INR", "4h")
+
+
+def test_delta_india_public_candles_carry_funding_and_orders_stay_disabled(monkeypatch):
+    adapter = DeltaIndiaAdapter()
+    requested: list[str] = []
+
+    def fake_get_json(url: str):
+        requested.append(url)
+        if "FUNDING%3ABTCUSD" in url:  # funding prints only on the first candle
+            return [{"time": 1_704_067_200, "open": 0.01, "high": 0.01, "low": 0.01, "close": 0.01, "volume": None}]
+        return [  # newest first
+            {"time": 1_704_081_600, "open": 102.0, "high": 104.0, "low": 101.0, "close": 103.0, "volume": 20.0},
+            {"time": 1_704_067_200, "open": 100.0, "high": 102.5, "low": 99.0, "close": 102.0, "volume": 15.0},
+        ]
+
+    monkeypatch.setattr(adapter, "_get_json", fake_get_json)
+    candles = adapter.fetch_ohlcv("BTC/USD:PERP", "4h", limit=10, since=pd.Timestamp("2024-01-01T00:00Z"))
+
+    assert list(candles.columns) == ["timestamp", "open", "high", "low", "close", "volume", "funding_rate"]
+    assert candles["timestamp"].tolist() == [pd.Timestamp("2024-01-01T00:00Z"), pd.Timestamp("2024-01-01T04:00Z")]
+    assert candles["funding_rate"].tolist() == [0.01, 0.01]  # the last known rate is carried forward
+    assert "symbol=BTCUSD" in requested[0] and "resolution=4h" in requested[0]
+    assert DeltaIndiaAdapter.product_symbol("ETH/USD:PERP") == "ETHUSD"
+    with pytest.raises(ValueError, match="look like 'BTC/USD:PERP'"):
+        adapter.fetch_ohlcv("BTC/INR", "4h")
+    with pytest.raises(ValueError, match="candles support"):
+        adapter.fetch_ohlcv("BTC/USD:PERP", "7h")
+    with pytest.raises(NotImplementedError, match="paper-only"):
+        adapter.create_order(OrderRequest(symbol="BTC/USD:PERP", side="BUY", quantity=1))
+
+
+def test_candle_cache_keeps_the_funding_column(tmp_path, synthetic_candles):
+    cache = CandleCache(tmp_path)
+    candles = synthetic_candles.head(5).assign(funding_rate=[0.01, 0.02, 0.0, -0.01, 0.03])
+    cache.save("delta_india", "BTC/USD:PERP", "1h", candles)
+    loaded = cache.load("delta_india", "BTC/USD:PERP", "1h")
+    assert loaded["funding_rate"].tolist() == [0.01, 0.02, 0.0, -0.01, 0.03]
 
 
 # -- live-trading gate ----------------------------------------------------------------------------

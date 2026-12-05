@@ -9,11 +9,12 @@ from trading_bot.execution.base import StubAdapter
 
 
 class KiteMcxAdapter(StubAdapter):
-    """Reserved slot for MCX gold futures (GOLD, GOLDM) through Zerodha Kite Connect."""
+    """Reserved slot for MCX gold futures (Gold Mini first, also GOLD) through Zerodha Kite Connect."""
 
     name = "kite_mcx"
     venue = "Zerodha Kite Connect (MCX)"
     notes = (
-        "Kite Connect is a paid API and no keys are configured. Backtest and paper-trade "
+        "Kite Connect market data is a paid plan, order placement needs a broker-whitelisted static IP "
+        "under the SEBI retail algo framework, and no keys are configured. Backtest and paper-trade "
         "MCX gold from CSV data (MCX bhavcopy archives) instead."
     )

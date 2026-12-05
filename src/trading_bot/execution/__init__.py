@@ -3,12 +3,14 @@
 from trading_bot.execution.base import ExchangeAdapter, OrderRequest
 from trading_bot.execution.coindcx import CoinDCXAdapter
 from trading_bot.execution.coinswitch import CoinSwitchAdapter
+from trading_bot.execution.delta_india import DeltaIndiaAdapter
 from trading_bot.execution.kite_mcx import KiteMcxAdapter
 from trading_bot.execution.live_guard import LiveTradingRefused, assert_live_trading_allowed
 from trading_bot.execution.paper import PaperEngine
 from trading_bot.execution.zebpay import ZebPayAdapter
 
 ADAPTERS: dict[str, type[ExchangeAdapter]] = {
+    DeltaIndiaAdapter.name: DeltaIndiaAdapter,
     CoinDCXAdapter.name: CoinDCXAdapter,
     CoinSwitchAdapter.name: CoinSwitchAdapter,
     ZebPayAdapter.name: ZebPayAdapter,
@@ -28,6 +30,7 @@ __all__ = [
     "ADAPTERS",
     "CoinDCXAdapter",
     "CoinSwitchAdapter",
+    "DeltaIndiaAdapter",
     "ExchangeAdapter",
     "KiteMcxAdapter",
     "LiveTradingRefused",

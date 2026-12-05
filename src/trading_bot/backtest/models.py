@@ -28,6 +28,7 @@ class PendingOrder:
     stop: float | None = None
     target: float | None = None
     trail_distance: float | None = None
+    max_bars: int | None = None
 
 
 @dataclass
@@ -45,6 +46,12 @@ class Position:
     target: float | None
     trail_distance: float | None
     strategy: str
+    entry_gst: float = 0.0
+    entry_slippage: float = 0.0
+    initial_risk: float = 0.0
+    funding: float = 0.0
+    max_bars: int | None = None
+    bars_held: int = 0
 
 
 @dataclass(frozen=True)
@@ -63,11 +70,20 @@ class Fill:
     reason: str
     strategy: str
     mode: str
+    gst: float = 0.0
+    slippage: float = 0.0
 
 
 @dataclass(frozen=True)
 class Trade:
-    """A closed round trip. ``net_pnl`` is after fees and any TDS charged to equity."""
+    """A closed round trip.
+
+    ``net_pnl`` (Ledger A, pre-tax) is gross PnL minus fees, GST, funding paid and any TDS
+    charged to equity. ``post_tax_pnl`` (Ledger B) replaces the creditable TDS with the
+    estimated income tax: gross minus fees, GST, funding and ``estimated_tax``.
+    ``slippage`` is the cost of slippage and tick rounding already inside ``gross_pnl``.
+    ``initial_risk`` is the planned loss to the initial stop, the unit of R multiples.
+    """
 
     symbol: str
     side: str
@@ -82,3 +98,14 @@ class Trade:
     net_pnl: float
     exit_reason: str
     strategy: str
+    gst: float = 0.0
+    funding: float = 0.0
+    slippage: float = 0.0
+    initial_risk: float = 0.0
+    estimated_tax: float = 0.0
+    post_tax_pnl: float = 0.0
+
+    @property
+    def r_multiple(self) -> float:
+        """Net PnL in units of initial risk (0 when the initial risk is unknown)."""
+        return self.net_pnl / self.initial_risk if self.initial_risk > 0 else 0.0
